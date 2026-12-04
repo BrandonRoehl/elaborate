@@ -99,7 +99,8 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
 
     func updateAttachmentCaret() {
         let rect = caretLocation.flatMap { gutter.coordinator?.attachmentCaretRect(at: $0, width: 2) }
-        updateNativeInsertionIndicators(in: self, hidden: rect != nil)
+        // A selection must hide every indicator, super.shouldDrawInsertionPoint can be stale mid-drag
+        updateNativeInsertionIndicators(in: self, hidden: caretLocation == nil || rect != nil)
         // Only a lone caret gets the custom indicator, any selection hides it
         guard let rect, super.shouldDrawInsertionPoint else {
             attachmentCaret.displayMode = .hidden
@@ -111,6 +112,10 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
         if subviews.last !== attachmentCaret {
             addSubview(attachmentCaret, positioned: .above, relativeTo: nil)
         }
+    }
+
+    override var shouldDrawInsertionPoint: Bool {
+        caretLocation != nil && super.shouldDrawInsertionPoint
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
