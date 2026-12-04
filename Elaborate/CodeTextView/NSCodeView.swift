@@ -74,20 +74,23 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
         gutter.needsDisplay = true
     }
 
-    private var resultAttachmentCaretRect: CGRect? {
+    /// The location of the caret, nil when there is a selection or marked text
+    private var caretLocation: Int? {
         guard
             !hasMarkedText(),
             selectedRanges.count == 1,
             let range = selectedRanges.first?.rangeValue,
             range.length == 0
         else { return nil }
-        return gutter.coordinator?.attachmentCaretRect(at: range.location, width: 2)
+        return range.location
     }
 
     private func updateNativeInsertionIndicators(in view: NSView, hidden: Bool) {
         for subview in view.subviews {
-            if let indicator = subview as? NSTextInsertionIndicator, indicator !== attachmentCaret {
-                indicator.displayMode = hidden || !super.shouldDrawInsertionPoint ? .hidden : .automatic
+            if let indicator = subview as? NSTextInsertionIndicator {
+                if indicator !== attachmentCaret {
+                    indicator.displayMode = hidden || !super.shouldDrawInsertionPoint ? .hidden : .automatic
+                }
             } else {
                 updateNativeInsertionIndicators(in: subview, hidden: hidden)
             }
@@ -95,8 +98,9 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
     }
 
     func updateAttachmentCaret() {
-        let rect = resultAttachmentCaretRect
+        let rect = caretLocation.flatMap { gutter.coordinator?.attachmentCaretRect(at: $0, width: 2) }
         updateNativeInsertionIndicators(in: self, hidden: rect != nil)
+        // Only a lone caret gets the custom indicator, any selection hides it
         guard let rect, super.shouldDrawInsertionPoint else {
             attachmentCaret.displayMode = .hidden
             return
@@ -107,6 +111,11 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
         if subviews.last !== attachmentCaret {
             addSubview(attachmentCaret, positioned: .above, relativeTo: nil)
         }
+    }
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+        updateAttachmentCaret()
     }
 
     override func updateInsertionPointStateAndRestartTimer(_ restart: Bool) {
