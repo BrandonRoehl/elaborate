@@ -110,7 +110,9 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
                 indicator.displayMode = .hidden
             }
             isNativeCaretSuppressed = true
-            attachmentCaret.frame = rect
+            if attachmentCaret.frame != rect {
+                attachmentCaret.frame = rect
+            }
             attachmentCaret.color = insertionPointColor
             attachmentCaret.displayMode = .automatic
             if subviews.last !== attachmentCaret {
@@ -259,6 +261,11 @@ extension CVCoordinator: NSTextViewDelegate {
 
     public func textViewDidChangeSelection(_ notification: Notification) {
         self.surface?.updateAttachmentCaret()
+        // TextKit repositions its own indicator after this notification, so
+        // reapply once it has settled
+        DispatchQueue.main.async { [weak self] in
+            self?.surface?.updateAttachmentCaret()
+        }
     }
 }
 #endif
