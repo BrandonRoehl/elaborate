@@ -34,6 +34,18 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
     let gutter = CodeGutterView()
     private var observedClipView: NSClipView?
 
+    /// Drawn instead of TextKit's indicator next to result attachments
+    private lazy var attachmentCaret: NSTextInsertionIndicator = {
+        let indicator = NSTextInsertionIndicator(frame: .zero)
+        indicator.displayMode = .hidden
+        indicator.effectsViewInserter = { [weak self] view in
+            self?.addSubview(view)
+        }
+        addSubview(indicator)
+        return indicator
+    }()
+    private var isNativeCaretSuppressed = false
+
     var gutterWidth: CGFloat = 0 {
         didSet {
             guard oldValue != gutterWidth else { return }
@@ -63,6 +75,73 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
 
     func refreshGutter() {
         gutter.needsDisplay = true
+    }
+
+    // MARK: Caret next to result attachments
+
+    private var attachmentCaretRect: CGRect? {
+        guard
+            !hasMarkedText(),
+            selectedRanges.count == 1,
+            let range = selectedRanges.first?.rangeValue,
+            range.length == 0
+        else { return nil }
+        return gutter.coordinator?.attachmentCaretRect(at: range.location, width: 2)
+    }
+
+    /// TextKit keeps its own indicator views, find them without descending
+    /// into the hosted result views
+    private func nativeCarets(in view: NSView) -> [NSTextInsertionIndicator] {
+        var found: [NSTextInsertionIndicator] = []
+        for subview in view.subviews where subview !== attachmentCaret && subview !== gutter {
+            if let indicator = subview as? NSTextInsertionIndicator {
+                found.append(indicator)
+            } else if !String(describing: type(of: subview)).hasPrefix("NSHostingView") {
+                found += nativeCarets(in: subview)
+            }
+        }
+        return found
+    }
+
+    func updateAttachmentCaret() {
+        let shouldDraw = window?.firstResponder === self && isEditable
+        if let rect = attachmentCaretRect, shouldDraw {
+            for indicator in nativeCarets(in: self) {
+                indicator.displayMode = .hidden
+            }
+            isNativeCaretSuppressed = true
+            attachmentCaret.frame = rect
+            attachmentCaret.color = insertionPointColor
+            attachmentCaret.displayMode = .automatic
+            if subviews.last !== attachmentCaret {
+                addSubview(attachmentCaret, positioned: .above, relativeTo: nil)
+            }
+        } else {
+            attachmentCaret.displayMode = .hidden
+            if isNativeCaretSuppressed {
+                isNativeCaretSuppressed = false
+                for indicator in nativeCarets(in: self) {
+                    indicator.displayMode = shouldDraw ? .automatic : .hidden
+                }
+            }
+        }
+    }
+
+    override func updateInsertionPointStateAndRestartTimer(_ restartFlag: Bool) {
+        super.updateInsertionPointStateAndRestartTimer(restartFlag)
+        updateAttachmentCaret()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let result = super.becomeFirstResponder()
+        updateAttachmentCaret()
+        return result
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let result = super.resignFirstResponder()
+        updateAttachmentCaret()
+        return result
     }
 
     private func updateContainerSize() {
@@ -125,6 +204,7 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
             textContainerInset = .zero
         }
         layoutGutter()
+        updateAttachmentCaret()
     }
 }
 
@@ -175,6 +255,10 @@ extension CodeTextView: NSViewRepresentable {
 extension CVCoordinator: NSTextViewDelegate {
     public func textDidChange(_ notification: Notification) {
         self.textDidChangeByUser()
+    }
+
+    public func textViewDidChangeSelection(_ notification: Notification) {
+        self.surface?.updateAttachmentCaret()
     }
 }
 #endif

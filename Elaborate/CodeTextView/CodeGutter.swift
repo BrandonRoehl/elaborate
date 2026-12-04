@@ -20,6 +20,8 @@ protocol CodeTextSurface: AnyObject {
     /// Where the text container starts in text view coordinates
     var containerOrigin: CGPoint { get }
     func refreshGutter()
+    /// Reposition the caret drawn next to result attachments
+    func updateAttachmentCaret()
 }
 
 enum GutterRenderer {

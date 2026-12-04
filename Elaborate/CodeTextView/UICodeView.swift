@@ -80,6 +80,19 @@ final class CodeUITextView: UITextView, CodeTextSurface {
         gutter.setNeedsDisplay()
     }
 
+    func updateAttachmentCaret() {
+        setNeedsLayout()
+    }
+
+    // UIKit has no public insertion indicator, its selection display asks for
+    // the caret rect, so answer with the one next to result attachments
+    override func caretRect(for position: UITextPosition) -> CGRect {
+        let rect = super.caretRect(for: position)
+        guard markedTextRange == nil else { return rect }
+        let offset = self.offset(from: beginningOfDocument, to: position)
+        return gutter.coordinator?.attachmentCaretRect(at: offset, width: rect.width) ?? rect
+    }
+
     private func updateInsets(footerHeight: CGFloat) {
         self.footerHeight = footerHeight
         let insets = UIEdgeInsets(top: 0, left: gutterWidth + GutterRenderer.textGap, bottom: footerHeight, right: 0)

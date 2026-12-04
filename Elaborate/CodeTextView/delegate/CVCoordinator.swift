@@ -134,6 +134,83 @@ public final class CVCoordinator: NSObject {
         }
     }
 
+    // MARK: - Caret around result attachments
+
+    /// Where the caret belongs next to a result attachment, in text view
+    /// coordinates. Before the attachment's newline it sits at the end of the
+    /// source line. After it, it sits on the trailing edge of the result view
+    /// at the view's height. Nil when the offset isn't next to an attachment.
+    func attachmentCaretRect(at offset: Int, width: CGFloat) -> CGRect? {
+        let newlineOffset: Int
+        let isAfterAttachment: Bool
+        if self.hasResultAttachment(at: offset) {
+            newlineOffset = offset
+            isAfterAttachment = false
+        } else if offset > 0 && self.hasResultAttachment(at: offset - 1) {
+            newlineOffset = offset - 1
+            isAfterAttachment = true
+        } else {
+            return nil
+        }
+
+        guard
+            let surface = self.surface,
+            let storage = self.contentStorage,
+            let layout = surface.textLayoutManager,
+            let location = storage.location(storage.documentRange.location, offsetBy: newlineOffset),
+            let end = storage.location(location, offsetBy: 1),
+            let range = NSTextRange(location: location, end: end)
+        else { return nil }
+
+        layout.ensureLayout(for: range)
+        guard let fragment = layout.textLayoutFragment(for: location) else { return nil }
+        let attachment = fragment.frameForTextAttachment(at: location)
+        guard !attachment.isEmpty else { return nil }
+
+        let origin = CGPoint(
+            x: surface.containerOrigin.x + fragment.layoutFragmentFrame.minX,
+            y: surface.containerOrigin.y + fragment.layoutFragmentFrame.minY
+        )
+
+        if isAfterAttachment {
+            // Inset by the caret width so it isn't clipped by the view's edge
+            return CGRect(
+                x: origin.x + max(attachment.minX, attachment.maxX - width),
+                y: origin.y + attachment.minY,
+                width: width,
+                height: attachment.height
+            )
+        }
+
+        // The attachment sits on its own line, the source line is the one above
+        if
+            let attachmentLine = fragment.textLineFragment(for: location, isUpstreamAffinity: false),
+            let index = fragment.textLineFragments.firstIndex(where: { $0 === attachmentLine }),
+            index > 0
+        {
+            let source = fragment.textLineFragments[index - 1].typographicBounds
+            return CGRect(
+                x: origin.x + source.maxX,
+                y: origin.y + source.minY,
+                width: width,
+                height: source.height
+            )
+        }
+
+        // An empty source line has no text to trail
+        return CGRect(
+            x: origin.x + attachment.minX,
+            y: origin.y + attachment.minY,
+            width: width,
+            height: ceil(OSMonoFont.ascender - OSMonoFont.descender)
+        )
+    }
+
+    private func hasResultAttachment(at offset: Int) -> Bool {
+        guard self.lineIndex.newlines.contains(offset) else { return false }
+        return self.hosts[self.lineIndex.lineNumber(at: offset)] != nil
+    }
+
     /// The text changed (typing or the binding) so line derived state is stale
     func linesDidChange() {
         self.refreshGutterWidth()
@@ -163,6 +240,7 @@ public final class CVCoordinator: NSObject {
             storage.edited(.editedAttributes, range: full, changeInLength: 0)
         }
         self.surface?.refreshGutter()
+        self.surface?.updateAttachmentCaret()
     }
 
     // MARK: - Gutter and footer
