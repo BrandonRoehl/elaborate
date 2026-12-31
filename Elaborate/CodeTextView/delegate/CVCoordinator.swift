@@ -17,15 +17,15 @@ public final class CVCoordinator: NSObject {
     static let logger = Logger(subsystem: "elb", category: "coordinator")
 
     var text: Binding<String>
-    var results: [Int: ResultGroup] = [:]
+    private var results: [Int: ResultGroup] = [:]
 
     weak var surface: (any CodeTextSurface)?
 
     /// One persistent hosted view per line that has results
-    var hosts: [Int: ResultHost] = [:]
-    var tailHost: ResultHost?
+    private var hosts: [Int: ResultHost] = [:]
+    private var footerGroups: [Int: ResultGroup] = [:]
 
-    private var cachedIndex: LineIndex?
+    private(set) var lineIndex = LineIndex("")
 
     let language: LanguageConfiguration?
     private var parser: Parser?
@@ -48,21 +48,35 @@ public final class CVCoordinator: NSObject {
 
     // MARK: - Syntax tree
 
-    /// Reparse after a text storage edit. Offsets are UTF-16 code units, which
-    /// tree-sitter sees as bytes doubled.
-    func languageDidEdit(range editedRange: NSRange, changeInLength delta: Int) {
-        guard let parser else { return }
-        if let tree = self.tree {
-            tree.edit(InputEdit(
-                startByte: editedRange.location * 2,
-                oldEndByte: (editedRange.upperBound - delta) * 2,
-                newEndByte: editedRange.upperBound * 2,
-                startPoint: .zero,
-                oldEndPoint: .zero,
-                newEndPoint: .zero
-            ))
+    func didEdit(_ storage: NSTextStorage, range: NSRange, delta: Int) {
+        currentText = storage.string
+        let edit = lineIndex.applyEdit(in: storage.mutableString, range: range, delta: delta)
+        if let parser {
+            let previous = tree
+            previous?.edit(edit)
+            tree = parser.parse(tree: previous, string: currentText)
+            // A delimiter can change syntax past the edited paragraph.
+            if let previous, let tree {
+                for change in tree.changedRanges(from: previous) {
+                    let start = Int(change.bytes.lowerBound) / 2
+                    let end = Int(change.bytes.upperBound) / 2
+                    if start < range.location || end > range.upperBound {
+                        storage.edited(.editedAttributes, range: NSRange(start..<end), changeInLength: 0)
+                    }
+                }
+            }
         }
-        self.tree = parser.parse(tree: self.tree, string: self.currentText)
+        let shift = Int(edit.newEndPoint.row) - Int(edit.oldEndPoint.row)
+        if shift != 0, !results.isEmpty {
+            // Existing attachments after the edit moved with their source.
+            // Results remain keyed by absolute line, so refresh both locations.
+            let first = Int(edit.startPoint.row) + 1
+            let moved = hosts.keys.filter { $0 >= first }.map { $0 + shift }
+            placeResults(results)
+            invalidateResults(on: Set(moved + hosts.keys.filter { $0 >= first }), in: storage)
+        }
+        if shift != 0 { refreshGutterWidth() }
+        surface?.refreshGutter()
     }
 
     /// The highlight names and ranges (in storage coordinates) that touch `range`
@@ -82,20 +96,8 @@ public final class CVCoordinator: NSObject {
 
     // MARK: - Line bookkeeping
 
-    var lineIndex: LineIndex {
-        if let cachedIndex { return cachedIndex }
-        let index = LineIndex(self.currentText)
-        self.cachedIndex = index
-        return index
-    }
-
-    var currentText: String {
-        return self.textStorage?.string ?? ""
-    }
-
-    func invalidateLineIndex() {
-        self.cachedIndex = nil
-    }
+    // Reuse the same snapshot for the parser, paragraph queries and binding.
+    private var currentText = ""
 
     var contentStorage: NSTextContentStorage? {
         return self.surface?.textLayoutManager?.textContentManager as? NSTextContentStorage
@@ -109,16 +111,19 @@ public final class CVCoordinator: NSObject {
 
     func attach(_ surface: some CodeTextSurface) {
         self.surface = surface
+        surface.gutter.coordinator = self
+        surface.textLayoutManager?.textContainer?.lineFragmentPadding = 0
+        currentText = textStorage?.string ?? ""
+        lineIndex = LineIndex(currentText)
         self.contentStorage?.delegate = self
         self.textStorage?.delegate = self
-        self.surface?.textLayoutManager?.delegate = self
+        refreshGutterWidth()
     }
 
     func update(_ codeView: borrowing CodeTextView) {
         self.text = codeView.text
 
-        // TODO: this check is very slow and also dumb but I don't have time
-        if self.text.wrappedValue != self.currentText {
+        if !self.text.wrappedValue.utf8.elementsEqual(self.currentText.utf8) {
             self.contentStorage?.performEditingTransaction {
                 self.textStorage?.setAttributedString(NSAttributedString(string: self.text.wrappedValue))
             }
@@ -129,7 +134,7 @@ public final class CVCoordinator: NSObject {
     /// Called after the user edits the text
     func textDidChangeByUser() {
         let newText = self.currentText
-        if self.text.wrappedValue != newText {
+        if !self.text.wrappedValue.utf8.elementsEqual(newText.utf8) {
             self.text.wrappedValue = newText
         }
     }
@@ -137,7 +142,7 @@ public final class CVCoordinator: NSObject {
     /// A caret rectangle for the source-line side of a result attachment.
     /// After the attachment, the native caret already starts the next source line.
     func attachmentCaretRect(at offset: Int, width: CGFloat) -> CGRect? {
-        guard self.hasResultAttachment(at: offset) else { return nil }
+        guard resultHost(at: offset) != nil else { return nil }
         let newlineOffset = offset
 
         guard
@@ -186,71 +191,69 @@ public final class CVCoordinator: NSObject {
         )
     }
 
-    private func hasResultAttachment(at offset: Int) -> Bool {
-        guard self.lineIndex.newlines.contains(offset) else { return false }
-        return self.hosts[self.lineIndex.lineNumber(at: offset)] != nil
-    }
-
-    /// The text changed (typing or the binding) so line derived state is stale
-    func linesDidChange() {
-        self.refreshGutterWidth()
-        self.refreshFooter()
-        self.surface?.refreshGutter()
+    func resultHost(at offset: Int) -> ResultHost? {
+        guard !hosts.isEmpty else { return nil }
+        let line = lineIndex.lineNumber(at: offset)
+        guard line <= lineIndex.newlines.count, lineIndex.newlines[line - 1] == offset else { return nil }
+        return hosts[line]
     }
 
     private func apply(results new: [Int: ResultGroup]) {
-        guard new != self.results else { return }
-        let old = self.results
-        self.results = new
-
-        for (line, group) in new where old[line] != group {
-            if let host = self.hosts[line] {
-                host.setRoot(group)
-            } else {
-                self.hosts[line] = ResultHost(group)
-            }
+        guard new != results else { return }
+        let changed = Set(hosts.keys).union(new.keys).filter {
+            $0 > 0 && $0 <= lineIndex.newlines.count && results[$0] != new[$0]
         }
-        self.hosts = self.hosts.filter { new[$0.key] != nil }
-        self.refreshFooter()
-
-        // Rebuild the paragraphs so the attachments pick up the new views
-        guard let storage = self.textStorage, storage.length > 0 else { return }
-        let full = NSRange(location: 0, length: storage.length)
-        self.contentStorage?.performEditingTransaction {
-            storage.edited(.editedAttributes, range: full, changeInLength: 0)
+        placeResults(new)
+        results = new
+        guard !changed.isEmpty, let storage = textStorage else { return }
+        contentStorage?.performEditingTransaction {
+            invalidateResults(on: changed, in: storage)
         }
-        self.surface?.refreshGutter()
-        self.surface?.updateAttachmentCaret()
+        surface?.refreshGutter()
+        surface?.updateAttachmentCaret()
     }
 
-    // MARK: - Gutter and footer
+    private func invalidateResults(on lines: Set<Int>, in storage: NSTextStorage) {
+        for line in lines where line > 0 && line <= lineIndex.newlines.count {
+            let newline = NSRange(location: lineIndex.newlines[line - 1], length: 1)
+            storage.edited(.editedAttributes, range: newline, changeInLength: 0)
+        }
+    }
+
+    private func placeResults(_ groups: [Int: ResultGroup]) {
+        let count = lineIndex.newlines.count
+        hosts = hosts.filter { $0.key <= count && groups[$0.key] != nil }
+        for (line, group) in groups where line > 0 && line <= count {
+            if let host = hosts[line] {
+                if results[line] != group { host.setRoot(group) }
+            } else {
+                hosts[line] = ResultHost(group)
+            }
+        }
+
+        let tail = groups.filter { $0.key > count }
+        guard tail != footerGroups else { return }
+        footerGroups = tail
+        guard !tail.isEmpty else {
+            surface?.footer = nil
+            return
+        }
+        let root = VStack(spacing: 0) {
+            ForEach(tail.sorted { $0.key < $1.key }, id: \.key) { $0.value }
+        }
+        if let footer = surface?.footer {
+            footer.setRoot(root)
+            surface?.requestLayout()
+        } else {
+            surface?.footer = ResultHost(root)
+        }
+    }
 
     func refreshGutterWidth() {
         let digits = "\(max(self.lineIndex.lineCount, 1) * 10)"
         let width = ceil(digits.size(withAttributes: [.font: OSMonoFont]).width) + 8
         if let surface = self.surface, surface.gutterWidth != width {
             surface.gutterWidth = width
-        }
-    }
-
-    /// Results for lines that have no newline to stand in for, ex. the last line
-    func refreshFooter() {
-        let terminated = self.lineIndex.newlines.count
-        let tail = self.results.filter { $0.key > terminated }.sorted { $0.key < $1.key }.map(\.value)
-        guard !tail.isEmpty else {
-            self.tailHost = nil
-            self.surface?.footer = nil
-            return
-        }
-        let root = VStack(spacing: 0) {
-            ForEach(tail.indices, id: \.self) { tail[$0] }
-        }
-        if let host = self.tailHost {
-            host.setRoot(root)
-        } else {
-            let host = ResultHost(root)
-            self.tailHost = host
-            self.surface?.footer = host
         }
     }
 }

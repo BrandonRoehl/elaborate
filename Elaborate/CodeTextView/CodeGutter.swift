@@ -13,14 +13,61 @@ struct GutterLine {
 
 /// What the coordinator needs from the platform text view
 @MainActor
-protocol CodeTextSurface: AnyObject {
+protocol CodeTextSurface: OSView {
     var textLayoutManager: NSTextLayoutManager? { get }
+    var gutter: CodeGutterView { get }
     var gutterWidth: CGFloat { get set }
     var footer: ResultHost? { get set }
     /// Where the text container starts in text view coordinates
     var containerOrigin: CGPoint { get }
-    func refreshGutter()
     func updateAttachmentCaret()
+}
+
+extension CodeGutterView {
+    func drawNumbers(in rect: CGRect) {
+        guard let coordinator else { return }
+        let visible = rect.intersection(bounds).offsetBy(dx: 0, dy: frame.minY)
+        GutterRenderer.draw(coordinator.gutterLines(in: visible), originY: frame.minY, width: bounds.width)
+    }
+}
+
+extension CodeTextSurface {
+    func refreshGutter() {
+#if os(macOS)
+        gutter.needsDisplay = true
+#else
+        gutter.setNeedsDisplay()
+#endif
+    }
+
+    func layoutGutter(in visible: CGRect) {
+        let frame = CGRect(x: 0, y: visible.minY, width: gutterWidth, height: visible.height)
+        if gutter.frame != frame { gutter.frame = frame }
+        refreshGutter()
+    }
+
+    func installFooter(replacing previous: ResultHost?) {
+        guard previous !== footer else { return }
+        previous?.view.removeFromSuperview()
+        if let footer { addSubview(footer.view) }
+        requestLayout()
+    }
+
+    func layoutFooter() -> CGFloat {
+        guard let footer, let layout = textLayoutManager, let container = layout.textContainer else { return 0 }
+        let size = footer.size(fitting: container.size.width)
+        let origin = CGPoint(x: containerOrigin.x, y: containerOrigin.y + layout.usageBoundsForTextContainer.maxY)
+        footer.view.frame = CGRect(origin: origin, size: size)
+        return size.height
+    }
+
+    func requestLayout() {
+#if os(macOS)
+        needsLayout = true
+#else
+        setNeedsLayout()
+#endif
+    }
 }
 
 enum GutterRenderer {

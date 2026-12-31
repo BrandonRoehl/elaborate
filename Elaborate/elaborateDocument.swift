@@ -15,7 +15,11 @@ extension UTType {
 }
 
 struct ElaborateDocument: FileDocument {
-    var text: String
+    // Copied with a run snapshot, never written into the source file.
+    private(set) var revision = UUID()
+    var text: String {
+        didSet { revision = UUID() }
+    }
 
     init(text: String = ") help") {
         self.text = text

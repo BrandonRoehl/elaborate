@@ -28,28 +28,12 @@ final class CodeGutterView: UIView {
     override func draw(_ rect: CGRect) {
         GutterRenderer.backgroundColor.setFill()
         UIRectFillUsingBlendMode(rect.intersection(bounds), .normal)
-        guard let coordinator else { return }
-        let visible = CGRect(x: 0, y: frame.minY + rect.minY, width: bounds.width, height: rect.height)
-        GutterRenderer.draw(coordinator.gutterLines(in: visible), originY: frame.minY, width: bounds.width)
+        drawNumbers(in: rect)
     }
 }
 
 final class CodeUITextView: UITextView, CodeTextSurface {
     let gutter = CodeGutterView()
-
-    init() {
-        let contentStorage = NSTextContentStorage()
-        let layoutManager = NSTextLayoutManager()
-        contentStorage.addTextLayoutManager(layoutManager)
-        let container = NSTextContainer()
-        layoutManager.textContainer = container
-        super.init(frame: .zero, textContainer: container)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
 
     var gutterWidth: CGFloat = 0 {
         didSet {
@@ -60,24 +44,13 @@ final class CodeUITextView: UITextView, CodeTextSurface {
     }
 
     var footer: ResultHost? {
-        didSet {
-            guard oldValue !== footer else { return }
-            oldValue?.view.removeFromSuperview()
-            if let footer {
-                addSubview(footer.view)
-            }
-            setNeedsLayout()
-        }
+        didSet { installFooter(replacing: oldValue) }
     }
 
     private var footerHeight: CGFloat = 0
 
     var containerOrigin: CGPoint {
         CGPoint(x: textContainerInset.left, y: textContainerInset.top)
-    }
-
-    func refreshGutter() {
-        gutter.setNeedsDisplay()
     }
 
     func updateAttachmentCaret() {
@@ -104,24 +77,9 @@ final class CodeUITextView: UITextView, CodeTextSurface {
         if gutter.superview == nil {
             addSubview(gutter)
         }
-        if let footer, let layout = textLayoutManager {
-            let width = textContainer.size.width
-            let height = footer.size(fitting: width).height
-            if height != footerHeight {
-                updateInsets(footerHeight: height)
-            }
-            let used = layout.usageBoundsForTextContainer
-            footer.view.frame = CGRect(x: gutterWidth + GutterRenderer.textGap, y: textContainerInset.top + used.maxY, width: width, height: height)
-        } else if footerHeight != 0 {
-            updateInsets(footerHeight: 0)
-        }
-
-        // Only back the part of the gutter that is on screen
-        let frame = CGRect(x: 0, y: bounds.minY, width: gutterWidth, height: bounds.height)
-        if gutter.frame != frame {
-            gutter.frame = frame
-        }
-        gutter.setNeedsDisplay()
+        let height = layoutFooter()
+        if height != footerHeight { updateInsets(footerHeight: height) }
+        layoutGutter(in: bounds)
     }
 }
 
@@ -129,10 +87,10 @@ extension CodeTextView: UIViewRepresentable {
     public typealias Coordinator = CVCoordinator
 
     public func makeUIView(context: Context) -> UITextView {
-        let textView = CodeUITextView()
-        textView.gutter.coordinator = context.coordinator
+        // UIKit's textViewUsingTextLayoutManager: factory can return a base
+        // UITextView. The designated initializer preserves our subclass.
+        let textView = CodeUITextView(frame: .zero, textContainer: nil)
         textView.textContainerInset = .zero
-        textView.textContainer.lineFragmentPadding = 0
         textView.autocapitalizationType = .none
         textView.autocorrectionType = .no
         textView.smartQuotesType = .no
@@ -145,7 +103,6 @@ extension CodeTextView: UIViewRepresentable {
 
         context.coordinator.attach(textView)
         context.coordinator.update(self)
-        context.coordinator.linesDidChange()
         return textView
     }
 

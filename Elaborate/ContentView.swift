@@ -10,6 +10,15 @@ import Elb
 import SwiftUI
 import os
 
+struct RunResults {
+    let revision: UUID
+    let groups: [Int: ResultGroup]
+
+    func messages(for document: ElaborateDocument) -> [Int: ResultGroup] {
+        revision == document.revision ? groups : [:]
+    }
+}
+
 struct ContentView: View {
     static let logger = Logger(subsystem: "elb", category: "content")
 
@@ -17,9 +26,10 @@ struct ContentView: View {
 
     @State var running: Bool = false
 
-    @State private var messages: [Int: ResultGroup] = [:] {
+    @State private var results: RunResults? {
         didSet {
-            for (line, view) in self.messages {
+            guard let results else { return }
+            for (line, view) in results.groups {
                 for result in view.results {
                     let msg = result.output ?? ""
                     switch result.status {
@@ -35,13 +45,12 @@ struct ContentView: View {
         }
     }
 
-    @State var debounce = AsyncChannel<ElaborateDocument>()
-    @State var instant = AsyncChannel<ElaborateDocument>()
+    @State private var requests = AsyncChannel<ElaborateDocument>()
 
     var body: some View {
         CodeView(
             text: $document.text,
-            messages: $messages,
+            messages: results?.messages(for: document) ?? [:],
         )
         .toolbarRole(.editor)
         .toolbar {
@@ -50,10 +59,8 @@ struct ContentView: View {
                     ProgressView()
                 } else {
                     Button("Run", systemImage: "play.fill") {
-                        running = true
-                        Task {
-                            await self.instant.send(self.document)
-                        }
+                        let snapshot = document
+                        Task { await requests.send(snapshot) }
                     }
                     .keyboardShortcut("r", modifiers: .command)
                     .buttonStyle(.borderedProminent)
@@ -61,49 +68,39 @@ struct ContentView: View {
             }
         }
         .task(priority: .utility) {
-            let typing = self.debounce.debounce(for: .milliseconds(500))
-            let stream = merge(typing, instant)
-            for await doc in stream {
-                Self.logger.debug("Running")
-                await run(doc)
-                Self.logger.debug("Ran")
+            // Serialize runs, including explicit Run requests.
+            for await snapshot in requests {
+                guard snapshot.revision == document.revision else { continue }
+                await run(snapshot)
             }
-            Self.logger.info("Closing task")
         }
-        .onDisappear {
-            self.debounce.finish()
-            self.instant.finish()
-        }
-        .onChange(of: self.document.text, initial: true) {
-            // Snapshot on the main actor so the binding is never read off-main
-            let snapshot = self.document
-            let debounce = self.debounce
-            Task(priority: .utility) {
-				Self.logger.debug("Sending")
-                await debounce.send(snapshot)
-				Self.logger.debug("Sent")
+        .task(id: document.revision) {
+            let snapshot = document
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+                await requests.send(snapshot)
+            } catch is CancellationError {
+                // A newer edit superseded this run.
+            } catch {
+                Self.logger.error("Could not schedule run: \(error)")
             }
         }
     }
 
-    nonisolated func run(_ document: borrowing ElaborateDocument) async {
-        await Task.detached(priority: .high) { @MainActor in
-            running = true
-        }.value
-        let text = document.text
+    private func run(_ snapshot: ElaborateDocument) async {
+        running = true
+        defer { running = false }
+        let text = snapshot.text
         // Run the blocking Go call on its own thread, not the cooperative pool
         let responses = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: elbExecute(text))
             }
         }
-		await Task.detached(priority: .high) { @MainActor in
-			self.messages = Dictionary(grouping: responses) { result in
-				Int(clamping: result.line)
-			}.mapValues(ResultGroup.init(results:))
-			self.running = false
-			Self.logger.debug("Done updating the main actor")
-		}.value
+        guard !Task.isCancelled, snapshot.revision == document.revision else { return }
+        let groups = Dictionary(grouping: responses) { Int(clamping: $0.line) }
+            .mapValues(ResultGroup.init(results:))
+        results = RunResults(revision: snapshot.revision, groups: groups)
     }
 }
 

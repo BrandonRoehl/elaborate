@@ -13,7 +13,7 @@ import OSLog
 
 struct CodeView: View {
     @Binding var text: String
-    @Binding var messages: [Int: ResultGroup]
+    let messages: [Int: ResultGroup]
 
     private static let logger = Logger(subsystem: "org.brandonroehl.elaborate", category: "CodeView")
 
@@ -48,7 +48,7 @@ struct CodeView: View {
 #Preview {
     CodeView(
         text: .constant("count \"Hello World\"\nprint (2 * 100)\n"),
-        messages: .constant([
+        messages: [
             1: ResultGroup(results: [
                 Response(
                     line: 1,
@@ -72,6 +72,6 @@ struct CodeView: View {
                     status: .eof,
                 )
             ])
-        ])
+        ]
     )
 }

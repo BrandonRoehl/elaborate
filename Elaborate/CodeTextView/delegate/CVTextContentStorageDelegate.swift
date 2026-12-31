@@ -66,33 +66,19 @@ extension CVCoordinator: @MainActor NSTextContentStorageDelegate {
             return nil
         }
 
-		let paragraph = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
-		
-		paragraph.setAttributes(colorAttr("TextColor"), range: NSRange(location: 0, length: range.length))
-
-		let rawString = paragraph.string
-
-		// MARK: Highlight
-		let bounds = NSRange(location: 0, length: range.length)
-		for highlight in self.highlights(in: range) {
-			guard let color = highlightColorName(for: highlight.nameComponents) else { continue }
-			let local = NSRange(location: highlight.range.location - range.location, length: highlight.range.length)
-			let clamped = NSIntersectionRange(local, bounds)
-			guard clamped.length > 0 else { continue }
-			paragraph.addAttributes(colorAttr(color), range: clamped)
-		}
-
-		// MARK: Insert the attachment
-
-        let last = range.length - 1
-        guard (rawString as NSString).character(at: last) == 0x0A else {
-			return NSTextParagraph(attributedString: paragraph)
+        let paragraph = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+        paragraph.setAttributes(colorAttr("TextColor"), range: NSRange(location: 0, length: range.length))
+        for highlight in highlights(in: range) {
+            guard let color = highlightColorName(for: highlight.nameComponents) else { continue }
+            let overlap = NSIntersectionRange(highlight.range, range)
+            guard overlap.length > 0 else { continue }
+            let local = NSRange(location: overlap.location - range.location, length: overlap.length)
+            paragraph.addAttributes(colorAttr(color), range: local)
         }
 
-        // The paragraph starts on the line its newline ends
-        let line = self.lineIndex.lineNumber(at: range.location)
-        guard let host = self.hosts[line] else {
-			return NSTextParagraph(attributedString: paragraph)
+        let last = range.length - 1
+        guard let host = resultHost(at: range.upperBound - 1) else {
+            return NSTextParagraph(attributedString: paragraph)
         }
 
         let attributes = paragraph.attributes(at: last, effectiveRange: nil)

@@ -24,15 +24,14 @@ final class CodeGutterView: NSView {
         guard !area.isEmpty else { return }
         GutterRenderer.backgroundColor.setFill()
         area.fill(using: .sourceOver)
-        guard let coordinator else { return }
-        let visible = CGRect(x: 0, y: frame.minY + dirtyRect.minY, width: bounds.width, height: dirtyRect.height)
-        GutterRenderer.draw(coordinator.gutterLines(in: visible), originY: frame.minY, width: bounds.width)
+        drawNumbers(in: dirtyRect)
     }
 }
 
 final class CodeNSTextView: NSTextView, CodeTextSurface {
     let gutter = CodeGutterView()
-    private var observedClipView: NSClipView?
+    private weak var observedClipView: NSClipView?
+    private var hidingNativeCaret = false
     private lazy var attachmentCaret: NSTextInsertionIndicator = {
         let indicator = NSTextInsertionIndicator(frame: .zero)
         indicator.displayMode = .hidden
@@ -53,14 +52,7 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
     }
 
     var footer: ResultHost? {
-        didSet {
-            guard oldValue !== footer else { return }
-            oldValue?.view.removeFromSuperview()
-            if let footer {
-                addSubview(footer.view)
-            }
-            needsLayout = true
-        }
+        didSet { installFooter(replacing: oldValue) }
     }
 
     var containerOrigin: CGPoint { textContainerOrigin }
@@ -68,10 +60,6 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
     // The container is shifted right to make room for the gutter
     override var textContainerOrigin: NSPoint {
         NSPoint(x: gutterWidth + GutterRenderer.textGap, y: 0)
-    }
-
-    func refreshGutter() {
-        gutter.needsDisplay = true
     }
 
     private var resultAttachmentCaretRect: CGRect? {
@@ -96,7 +84,10 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
 
     func updateAttachmentCaret() {
         let rect = resultAttachmentCaretRect
-        updateNativeInsertionIndicators(in: self, hidden: rect != nil)
+        // Let AppKit manage its indicators during ordinary typing.
+        guard rect != nil || hidingNativeCaret else { return }
+        hidingNativeCaret = rect != nil
+        updateNativeInsertionIndicators(in: self, hidden: hidingNativeCaret)
         guard let rect, super.shouldDrawInsertionPoint else {
             attachmentCaret.displayMode = .hidden
             return
@@ -134,46 +125,28 @@ final class CodeNSTextView: NSTextView, CodeTextSurface {
             gutter.layer?.masksToBounds = true
             addSubview(gutter)
         }
-        if let clip = enclosingScrollView?.contentView, clip !== observedClipView {
+        let clip = enclosingScrollView?.contentView
+        if clip !== observedClipView {
             if let observedClipView {
                 NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observedClipView)
             }
             observedClipView = clip
+            guard let clip else { return }
             clip.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
         }
     }
 
     @objc private func scrolled(_ notification: Notification) {
-        layoutGutter()
-    }
-
-    private func layoutGutter() {
-        let visible = visibleRect
-        let frame = CGRect(x: 0, y: visible.minY, width: gutterWidth, height: visible.height)
-        if gutter.frame != frame {
-            gutter.frame = frame
-        }
-        gutter.needsDisplay = true
+        layoutGutter(in: visibleRect)
     }
 
     override func layout() {
         super.layout()
-        // The footer takes the room under the text, the inset is applied to
-        // both ends of the view so it is split in half
-        if let footer, let layout = textLayoutManager {
-            let width = textContainer?.size.width ?? 0
-            let height = footer.size(fitting: width).height
-            let inset = NSSize(width: 0, height: height / 2)
-            if textContainerInset != inset {
-                textContainerInset = inset
-            }
-            let used = layout.usageBoundsForTextContainer
-            footer.view.frame = CGRect(x: gutterWidth + GutterRenderer.textGap, y: used.maxY, width: width, height: height)
-        } else if textContainerInset != .zero {
-            textContainerInset = .zero
-        }
-        layoutGutter()
+        // AppKit applies the inset at both ends.
+        let inset = NSSize(width: 0, height: layoutFooter() / 2)
+        if textContainerInset != inset { textContainerInset = inset }
+        layoutGutter(in: visibleRect)
         updateAttachmentCaret()
     }
 }
@@ -183,14 +156,12 @@ extension CodeTextView: NSViewRepresentable {
 
     @MainActor public func makeNSView(context: Context) -> NSScrollView {
         let textView = CodeNSTextView(usingTextLayoutManager: true)
-        textView.gutter.coordinator = context.coordinator
         textView.minSize = NSSize(width: 0, height: 0)
         textView.maxSize = NSSize(width: CGFloat.infinity, height: CGFloat.infinity)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = false
-        textView.textContainer?.lineFragmentPadding = 0
         textView.backgroundColor = .clear
         textView.drawsBackground = false
         textView.textContainerInset = .zero
@@ -213,7 +184,6 @@ extension CodeTextView: NSViewRepresentable {
 
         context.coordinator.attach(textView)
         context.coordinator.update(self)
-        context.coordinator.linesDidChange()
         return scrollView
     }
 
