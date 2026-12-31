@@ -18,11 +18,19 @@ private func makeSurface() -> TestSurface {
 #endif
 }
 
+@MainActor
+private func mount(_ editor: CodeTextView, on surface: TestSurface) -> CVCoordinator {
+    let coordinator = editor.makeCoordinator()
+    coordinator.attach(surface)
+    coordinator.update(editor)
+    return coordinator
+}
+
 @MainActor @Test func storageEditsUpdateLineOffsets() throws {
     let surface = makeSurface()
     defer { withExtendedLifetime(surface) {} }
-    let delegate = CodeTextView(text: .constant("")).makeCoordinator()
-    delegate.attach(surface)
+    let delegate = mount(CodeTextView(text: .constant("")), on: surface)
+    let manager = try #require(surface.textLayoutManager)
     let textStorage = try #require(delegate.textStorage)
     #expect(textStorage.string.isEmpty)
     textStorage.mutableString.setString("""
@@ -123,6 +131,7 @@ private func makeSurface() -> TestSurface {
     """)
     #expect(textStorage.length == 49)
     #expect(delegate.lineIndex.newlines == [12, 13, 21, 22, 47, 48])
+    #expect(surface.textLayoutManager === manager)
 
 }
 
@@ -130,9 +139,8 @@ private func makeSurface() -> TestSurface {
 @MainActor @Test func ordinaryCodeWrapsAtSpaces() throws {
     let surface = makeSurface()
     let editor = CodeTextView(text: .constant("alpha bravo charlie delta"))
-    let coordinator = editor.makeCoordinator()
-    coordinator.attach(surface)
-    coordinator.update(editor)
+    let coordinator = mount(editor, on: surface)
+    defer { withExtendedLifetime(coordinator) {} }
     let layout = try #require(surface.textLayoutManager)
     let container = try #require(layout.textContainer)
     container.widthTracksTextView = false
@@ -153,6 +161,15 @@ private func makeSurface() -> TestSurface {
         let scroll = NSScrollView()
         let view = CodeNSTextView(usingTextLayoutManager: true)
         scroll.documentView = view
+        let next = NSScrollView()
+        scroll.documentView = nil
+        next.documentView = view
+        view.gutterWidth = 42
+        view.gutter.frame = .zero
+        NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        #expect(view.gutter.frame.width == 0)
+        NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: next.contentView)
+        #expect(view.gutter.frame.width == 42)
         document = view
     }
     for _ in 0..<100 where document != nil { try await Task.sleep(for: .milliseconds(20)) }
@@ -166,9 +183,7 @@ private func makeSurface() -> TestSurface {
     let binding = Binding(get: { document.text }, set: { document.text = $0 })
     let editor = CodeTextView(text: binding)
     let surface = makeSurface()
-    let coordinator = editor.makeCoordinator()
-    coordinator.attach(surface)
-    coordinator.update(editor)
+    let coordinator = mount(editor, on: surface)
     let storage = try #require(coordinator.textStorage)
     storage.mutableString.setString("e\u{301}\n")
     coordinator.textDidChangeByUser()
@@ -195,9 +210,7 @@ private func makeSurface() -> TestSurface {
 @MainActor @Test func resultsFollowTerminatingNewlines() throws {
     let editor = CodeTextView(text: .constant("😀"), results: [1: ResultGroup(results: [])])
     let surface = makeSurface()
-    let coordinator = editor.makeCoordinator()
-    coordinator.attach(surface)
-    coordinator.update(editor)
+    let coordinator = mount(editor, on: surface)
     let storage = try #require(coordinator.textStorage)
     #expect(surface.footer != nil)
     let inline = CodeTextView(text: .constant("😀\n"), results: editor.results)
@@ -209,17 +222,18 @@ private func makeSurface() -> TestSurface {
     #expect(storage.string == "😀\n")
     coordinator.update(editor)
     #expect(surface.footer != nil)
+    surface.frame = CGRect(x: 0, y: 0, width: 320, height: 500)
     let before = surface.footer
-    coordinator.update(CodeTextView(text: editor.text, results: [2: ResultGroup(results: [])]))
+    let height = surface.layoutFooter()
+    coordinator.update(CodeTextView(text: editor.text, results: [1: ResultGroup(results: []), 2: ResultGroup(results: [])]))
+    #expect(surface.layoutFooter() > height)
     #expect(surface.footer === before)
 }
 
 @MainActor @Test func footerUpdatesLeaveStorageUntouched() throws {
     let editor = CodeTextView(text: .constant("a\nb\nc"))
     let surface = makeSurface()
-    let coordinator = editor.makeCoordinator()
-    coordinator.attach(surface)
-    coordinator.update(editor)
+    let coordinator = mount(editor, on: surface)
     let storage = try #require(coordinator.textStorage)
     let center = NotificationCenter.default
     let observer = center.addObserver(forName: NSTextStorage.didProcessEditingNotification,
@@ -235,17 +249,13 @@ private func makeSurface() -> TestSurface {
     let language = try Ivy.configuration()
     let editor = CodeTextView(text: .constant("1\n2\n3\n4"), language: language)
     let surface = makeSurface()
-    let coordinator = editor.makeCoordinator()
-    coordinator.attach(surface)
-    coordinator.update(editor)
+    let coordinator = mount(editor, on: surface)
     let storage = try #require(coordinator.textStorage)
     for replacement in ["`😀\n2\n`", "2", "2\r\n3"] {
         storage.replaceCharacters(in: NSRange(location: 2, length: storage.length - 6), with: replacement)
         let fresh = CodeTextView(text: .constant(storage.string), language: language)
         let other = makeSurface()
-        let reference = fresh.makeCoordinator()
-        reference.attach(other)
-        reference.update(fresh)
+        let reference = mount(fresh, on: other)
         let range = NSRange(location: 0, length: storage.length)
         let captures = coordinator.highlights(in: range)
         #expect(!captures.isEmpty)
@@ -258,9 +268,7 @@ private func makeSurface() -> TestSurface {
     let editor = CodeTextView(text: .constant("abc\nx"), results: [1: ResultGroup(results: [])])
     let surface = makeSurface()
     surface.frame = CGRect(x: 0, y: 0, width: 320, height: 500)
-    let coordinator = editor.makeCoordinator()
-    coordinator.attach(surface)
-    coordinator.update(editor)
+    let coordinator = mount(editor, on: surface)
     let layout = try #require(surface.textLayoutManager)
     layout.ensureLayout(for: layout.documentRange)
     let fragment = try #require(layout.textLayoutFragment(for: layout.documentRange.location))
@@ -283,7 +291,67 @@ private func makeSurface() -> TestSurface {
     let original = ElaborateDocument(text: "1")
     var current = original
     current.text = "\n1"
-    let late = RunResults(revision: original.revision, groups: [1: ResultGroup(results: [])])
-    #expect(late.messages(for: current).isEmpty)
-    #expect(late.messages(for: original).keys.sorted() == [1])
+    var state = RunState()
+    state.running = true
+    state.finish([.init(line: 1, status: .value, output: "1")], from: original, current: current)
+    #expect(!state.running)
+    #expect(state.messages(for: current).isEmpty)
+    #expect(state.messages(for: original).isEmpty)
+    state.running = true
+    state.finish([.init(line: 2, status: .value, output: "1")], from: current, current: current)
+    #expect(!state.running)
+    #expect(state.messages(for: current).keys.sorted() == [2])
+    #expect(state.messages(for: original).isEmpty)
+}
+
+@MainActor @Test func multilineDelimiterRecolorsAnExistingParagraph() throws {
+    let editor = CodeTextView(text: .constant("1\n2\n`"), language: try Ivy.configuration())
+    let surface = makeSurface()
+    surface.frame = CGRect(x: 0, y: 0, width: 320, height: 500)
+    let coordinator = mount(editor, on: surface)
+    let storage = try #require(coordinator.textStorage)
+    let layout = try #require(surface.textLayoutManager)
+    let content = try #require(coordinator.contentStorage)
+    func color(at offset: Int) throws -> OSColor {
+        layout.ensureLayout(for: layout.documentRange)
+        let location = try #require(content.location(content.documentRange.location, offsetBy: offset))
+        let fragment = try #require(layout.textLayoutFragment(for: location))
+        let line = try #require(fragment.textLineFragments.first)
+        return try #require(line.attributedString.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? OSColor)
+    }
+    let number = try color(at: 2)
+    storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: "`")
+    let string = try color(at: 3)
+    #expect(number != string)
+    storage.replaceCharacters(in: NSRange(location: 0, length: 1), with: "")
+    #expect(try color(at: 2) == number)
+}
+
+@MainActor @Test func emptySourceLineSupportsResultAtNarrowWidths() throws {
+    let editor = CodeTextView(text: .constant("\nx"), results: [1: ResultGroup(results: [])])
+    let surface = makeSurface()
+    let coordinator = mount(editor, on: surface)
+    let layout = try #require(surface.textLayoutManager)
+    for width in [120, 320, 135] {
+        surface.frame = CGRect(x: 0, y: 0, width: width, height: 500)
+        layout.ensureLayout(for: layout.documentRange)
+        #expect(coordinator.attachmentCaretRect(at: 0, width: 2) != nil)
+        #expect(coordinator.attachmentCaretRect(at: 1, width: 2) == nil)
+    }
+}
+
+@MainActor @Test func oneInlineResultOnlyEditsItsOwnNewline() throws {
+    let editor = CodeTextView(text: .constant(String(repeating: "a\n", count: 1_000)))
+    let surface = makeSurface()
+    let coordinator = mount(editor, on: surface)
+    let storage = try #require(coordinator.textStorage)
+    let center = NotificationCenter.default
+    let observer = center.addObserver(forName: NSTextStorage.didProcessEditingNotification,
+                                      object: storage, queue: nil) { note in
+        let range = (note.object as? NSTextStorage)?.editedRange
+        #expect(range == NSRange(location: 999, length: 1))
+    }
+    defer { center.removeObserver(observer) }
+    coordinator.update(CodeTextView(text: editor.text, results: [500: ResultGroup(results: [])]))
+    #expect(coordinator.resultHost(at: 999) != nil)
 }

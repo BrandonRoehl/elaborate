@@ -58,6 +58,12 @@ struct LineIndex {
 
     var endsWithNewline: Bool { newlines.last == length - 1 }
 
+    /// Only terminated lines can host inline results.
+    func terminatingNewlineOffset(for line: Int) -> Int? {
+        guard line > 0, line < lineCount else { return nil }
+        return newlines[line - 1]
+    }
+
     /// The 1 based line that contains the character at `offset`
     func lineNumber(at offset: Int) -> Int {
         var low = 0

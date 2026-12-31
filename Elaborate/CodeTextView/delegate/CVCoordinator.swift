@@ -194,14 +194,14 @@ public final class CVCoordinator: NSObject {
     func resultHost(at offset: Int) -> ResultHost? {
         guard !hosts.isEmpty else { return nil }
         let line = lineIndex.lineNumber(at: offset)
-        guard line <= lineIndex.newlines.count, lineIndex.newlines[line - 1] == offset else { return nil }
+        guard lineIndex.terminatingNewlineOffset(for: line) == offset else { return nil }
         return hosts[line]
     }
 
     private func apply(results new: [Int: ResultGroup]) {
         guard new != results else { return }
         let changed = Set(hosts.keys).union(new.keys).filter {
-            $0 > 0 && $0 <= lineIndex.newlines.count && results[$0] != new[$0]
+            lineIndex.terminatingNewlineOffset(for: $0) != nil && results[$0] != new[$0]
         }
         placeResults(new)
         results = new
@@ -214,16 +214,16 @@ public final class CVCoordinator: NSObject {
     }
 
     private func invalidateResults(on lines: Set<Int>, in storage: NSTextStorage) {
-        for line in lines where line > 0 && line <= lineIndex.newlines.count {
-            let newline = NSRange(location: lineIndex.newlines[line - 1], length: 1)
+        for line in lines {
+            guard let offset = lineIndex.terminatingNewlineOffset(for: line) else { continue }
+            let newline = NSRange(location: offset, length: 1)
             storage.edited(.editedAttributes, range: newline, changeInLength: 0)
         }
     }
 
     private func placeResults(_ groups: [Int: ResultGroup]) {
-        let count = lineIndex.newlines.count
-        hosts = hosts.filter { $0.key <= count && groups[$0.key] != nil }
-        for (line, group) in groups where line > 0 && line <= count {
+        hosts = hosts.filter { lineIndex.terminatingNewlineOffset(for: $0.key) != nil && groups[$0.key] != nil }
+        for (line, group) in groups where lineIndex.terminatingNewlineOffset(for: line) != nil {
             if let host = hosts[line] {
                 if results[line] != group { host.setRoot(group) }
             } else {
@@ -231,7 +231,7 @@ public final class CVCoordinator: NSObject {
             }
         }
 
-        let tail = groups.filter { $0.key > count }
+        let tail = groups.filter { $0.key >= lineIndex.lineCount }
         guard tail != footerGroups else { return }
         footerGroups = tail
         guard !tail.isEmpty else {
